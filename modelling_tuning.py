@@ -11,26 +11,35 @@ import matplotlib.pyplot as plt
 
 from sklearn.model_selection import train_test_split, GridSearchCV
 from sklearn.ensemble import RandomForestRegressor
-from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score, confusion_matrix
 from sklearn.utils import estimator_html_repr
 
 
-def save_actual_vs_predicted_png(y_true, y_pred, out_path: str, title: str = "Actual vs Predicted"):
-    y_true = np.asarray(y_true)
-    y_pred = np.asarray(y_pred)
+def grade_to_class(g: float) -> int:
+    if g < 10:
+        return 0
+    elif g < 15:
+        return 1
+    return 2
+
+
+def save_confusion_matrix_png(y_true_cls, y_pred_cls, out_path: str, title: str = "Confusion Matrix"):
+    cm = confusion_matrix(y_true_cls, y_pred_cls, labels=[0, 1, 2])
 
     fig = plt.figure()
-    plt.scatter(y_true, y_pred, alpha=0.5)
-
-    mn = float(min(y_true.min(), y_pred.min()))
-    mx = float(max(y_true.max(), y_pred.max()))
-    plt.plot([mn, mx], [mn, mx], linestyle="--", linewidth=2, label="Perfect prediction")
-
-    plt.xlabel("Actual")
-    plt.ylabel("Predicted")
+    plt.imshow(cm)
     plt.title(title)
-    plt.legend()
-    plt.grid(True, alpha=0.3)
+    plt.xlabel("Predicted")
+    plt.ylabel("Actual")
+    plt.colorbar()
+
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            plt.text(j, i, str(cm[i, j]), ha="center", va="center")
+
+    plt.xticks([0, 1, 2], ["Low", "Medium", "High"])
+    plt.yticks([0, 1, 2], ["Low", "Medium", "High"])
+
     plt.tight_layout()
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
@@ -41,7 +50,7 @@ def main():
     mlflow.set_tracking_uri("http://127.0.0.1:5000")
     mlflow.set_experiment("Student Performance Prediction")
 
-    # === Load data (preprocessed) ===
+    # === Load data ===
     DATA_PATH = "namadataset_prepocessing/student_performance_processed.csv"
     df = pd.read_csv(DATA_PATH)
 
@@ -63,7 +72,7 @@ def main():
         "max_features": ["sqrt", "log2"],
     }
 
-    # === GridSearchCV ===
+    # === Tuning (GridSearchCV) ===
     base_model = RandomForestRegressor(random_state=42)
     grid = GridSearchCV(
         estimator=base_model,
@@ -71,23 +80,24 @@ def main():
         cv=5,
         scoring="neg_mean_squared_error",
         n_jobs=-1,
-        verbose=1,
+        verbose=1
     )
 
-    with mlflow.start_run(run_name="RandomForest_Tuned"):
+    with mlflow.start_run(run_name="RF_Tuned"):
         # ===== Train tuning =====
         grid.fit(X_train, y_train)
 
         best_model = grid.best_estimator_
         best_params = grid.best_params_
 
-        # CV best score is negative MSE (because scoring neg MSE)
+        # CV score is negative MSE (because scoring neg MSE)
         cv_best_mse = -float(grid.best_score_)
         cv_best_rmse = float(np.sqrt(cv_best_mse))
 
-        # ===== Evaluate on test =====
+        # ===== Predict test =====
         y_pred = best_model.predict(X_test)
 
+        # ===== Metrics regression =====
         test_mse = float(mean_squared_error(y_test, y_pred))
         test_rmse = float(np.sqrt(test_mse))
         test_mae = float(mean_absolute_error(y_test, y_pred))
@@ -111,17 +121,20 @@ def main():
             signature=mlflow.models.infer_signature(X_train, best_model.predict(X_train)),
         )
 
-        # ===== Artifacts (plot, json, estimator.html) =====
+        # ===== Artifacts (CM png, metric json, estimator html) =====
         with tempfile.TemporaryDirectory() as tmpdir:
-            # 1) Plot actual vs predicted
-            plot_path = os.path.join(tmpdir, "actual_vs_predicted.png")
-            save_actual_vs_predicted_png(
-                y_true=y_test,
-                y_pred=y_pred,
-                out_path=plot_path,
-                title="Actual vs Predicted (Student Final Grade G3)",
+            # 1) Confusion Matrix
+            y_test_cls = pd.Series(y_test).apply(grade_to_class)
+            y_pred_cls = pd.Series(y_pred).apply(grade_to_class)
+
+            cm_path = os.path.join(tmpdir, "training_confusion_matrix.png")
+            save_confusion_matrix_png(
+                y_true_cls=y_test_cls,
+                y_pred_cls=y_pred_cls,
+                out_path=cm_path,
+                title="Confusion Matrix (G3 classes: Low/Medium/High)"
             )
-            mlflow.log_artifact(plot_path)
+            mlflow.log_artifact(cm_path)
 
             # 2) metric_info.json
             metric_info = {
@@ -133,13 +146,14 @@ def main():
                 },
                 "best_params": best_params,
                 "target_column": target_column,
+                "notes": "Confusion matrix dibuat dari discretize G3 -> (Low<10, Medium 10-14, High>=15) hanya untuk visualisasi."
             }
             metric_path = os.path.join(tmpdir, "metric_info.json")
             with open(metric_path, "w", encoding="utf-8") as f:
                 json.dump(metric_info, f, indent=2)
             mlflow.log_artifact(metric_path)
 
-            # 3) estimator.html
+            # 3) estimator.html 
             estimator_path = os.path.join(tmpdir, "estimator.html")
             html = estimator_html_repr(best_model)
             with open(estimator_path, "w", encoding="utf-8") as f:
